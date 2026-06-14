@@ -1,0 +1,10 @@
+title       = "diseasesh"
+baseURL     = "https://diseasesh-cli.tamnd.com/"
+description = "A command line for diseasesh."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/diseasesh-cli"
