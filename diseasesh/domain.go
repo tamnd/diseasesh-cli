@@ -2,8 +2,7 @@ package diseasesh
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"regexp"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -19,9 +18,6 @@ import (
 // diseasesh:// URIs by routing to the operations Register installs. The same
 // Domain also builds the standalone diseasesh binary (see cli.NewApp), so the
 // binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the diseasesh driver. It carries no state; the per-run client is
@@ -36,10 +32,10 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "diseasesh",
-			Short:  "A command line for diseasesh.",
-			Long: `A command line for diseasesh.
+			Short:  "COVID-19 and pandemic statistics from disease.sh.",
+			Long: `A command line for disease.sh.
 
-diseasesh reads public diseasesh data over plain HTTPS, shapes it into
+diseasesh reads public disease.sh data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
 			Site: Host,
@@ -48,28 +44,32 @@ key, nothing to run alongside it.`,
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `diseasesh page` and
-	// `ant get diseasesh://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// global: single global COVID-19 stats, no args.
+	kit.Handle(app, kit.OpMeta{Name: "global", Group: "covid", Single: true,
+		Summary: "Global COVID-19 statistics"}, getGlobal)
 
-	// List op: members of a page, the home of `diseasesh links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// diseasesh://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// countries: list country stats.
+	kit.Handle(app, kit.OpMeta{Name: "countries", Group: "covid", List: true,
+		Summary: "List COVID-19 statistics by country", URIType: "country"},
+		listCountries)
+
+	// country: single country stats.
+	kit.Handle(app, kit.OpMeta{Name: "country", Group: "covid", Single: true,
+		Summary: "COVID-19 statistics for one country", URIType: "country", Resolver: true,
+		Args: []kit.Arg{{Name: "country", Help: "country name or 2-letter code"}}},
+		getCountry)
+
+	// vaccines: list vaccine coverage by country.
+	kit.Handle(app, kit.OpMeta{Name: "vaccines", Group: "covid", List: true,
+		Summary: "Vaccine coverage by country", URIType: "country"},
+		listVaccines)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,86 +88,109 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type globalIn struct {
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type countriesIn struct {
+	Sort   string  `kit:"flag" help:"sort by cases|deaths|recovered" default:"cases"`
+	Limit  int     `kit:"flag,inherit" help:"max results" default:"20"`
 	Client *Client `kit:"inject"`
+}
+
+type countryIn struct {
+	Country string  `kit:"arg" help:"country name or 2-letter code"`
+	Client  *Client `kit:"inject"`
+}
+
+type vaccinesIn struct {
+	Limit    int     `kit:"flag,inherit" help:"max results" default:"20"`
+	Lastdays int     `kit:"flag" help:"number of days of history" default:"7"`
+	Client   *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getGlobal(ctx context.Context, in globalIn, emit func(*GlobalStats) error) error {
+	g, err := in.Client.GetGlobal(ctx)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
+	return emit(g)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
+func listCountries(ctx context.Context, in countriesIn, emit func(*CountryStats) error) error {
+	sort := in.Sort
+	if sort == "" {
+		sort = "cases"
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	countries, err := in.Client.ListCountries(ctx, sort, limit)
+	if err != nil {
+		return err
+	}
+	for _, c := range countries {
+		if err := emit(c); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full diseasesh.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized diseasesh reference: %q", input)
+func getCountry(ctx context.Context, in countryIn, emit func(*CountryStats) error) error {
+	c, err := in.Client.GetCountry(ctx, in.Country)
+	if err != nil {
+		return err
 	}
-	return "page", id, nil
+	return emit(c)
+}
+
+func listVaccines(ctx context.Context, in vaccinesIn, emit func(*VaccineCoverage) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	lastdays := in.Lastdays
+	if lastdays <= 0 {
+		lastdays = 7
+	}
+	vaccines, err := in.Client.ListVaccines(ctx, limit, lastdays)
+	if err != nil {
+		return err
+	}
+	for _, v := range vaccines {
+		if err := emit(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Resolver: URI-native string functions, pure and network-free ---
+
+var countryCodeRE = regexp.MustCompile(`^[A-Z]{2}$`)
+
+// Classify turns any accepted input into the canonical (type, id).
+func (Domain) Classify(input string) (uriType, id string, err error) {
+	if input == "" {
+		return "", "", errs.Usage("empty reference")
+	}
+	if countryCodeRE.MatchString(input) {
+		return "country_code", input, nil
+	}
+	return "country", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "country", "country_code":
+		return "https://disease.sh/v3/covid-19/countries/" + id, nil
+	default:
 		return "", errs.Usage("diseasesh has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
 }
